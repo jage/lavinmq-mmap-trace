@@ -1,0 +1,233 @@
+#!/bin/sh
+# lavinmq-mmap-trace - Realtime mmap activity viewer for LavinMQ
+#
+# Traces page faults and readahead activity, resolving inodes to file paths.
+#
+# Usage: sudo ./lavinmq-mmap-trace [PID]
+#
+# Requires: bpftrace, awk
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BPFTRACE_SCRIPT="$SCRIPT_DIR/mmap-trace.bt"
+
+usage() {
+    echo "Usage: $0 [OPTIONS]"
+    echo ""
+    echo "Trace mmap/page fault activity for LavinMQ processes."
+    echo ""
+    echo "Options:"
+    echo "  -p PID    Trace specific PID instead of all lavinmq processes"
+    echo "  -n        No color output"
+    echo "  -h        Show this help"
+    echo ""
+    echo "Requires root privileges to run bpftrace."
+    exit 1
+}
+
+# Check for root
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Error: This script must be run as root (for bpftrace)" >&2
+    exit 1
+fi
+
+# Check dependencies
+if ! command -v bpftrace >/dev/null 2>&1; then
+    echo "Error: bpftrace not found. Install it with your package manager." >&2
+    exit 1
+fi
+
+# Check required tracepoints
+for tp in filemap:mm_filemap_fault filemap:mm_filemap_add_to_page_cache; do
+    if ! bpftrace -l "tracepoint:$tp" 2>/dev/null | grep -q "$tp"; then
+        echo "Error: tracepoint $tp not found. Kernel 5.10+ required." >&2
+        exit 1
+    fi
+done
+
+# Parse arguments
+PID=""
+NO_COLOR=""
+while getopts "p:nh" opt; do
+    case $opt in
+        p) PID="$OPTARG" ;;
+        n) NO_COLOR=1 ;;
+        h) usage ;;
+        *) usage ;;
+    esac
+done
+
+# Find lavinmq PID if not specified
+if [ -z "$PID" ]; then
+    PID=$(pgrep -x lavinmq 2>/dev/null | head -1 || true)
+    if [ -z "$PID" ]; then
+        echo "Warning: No lavinmq process found. Will trace any future lavinmq processes." >&2
+    fi
+fi
+
+# Build inode cache from /proc/PID/fd
+build_inode_cache() {
+    _pid="$1"
+    if [ -d "/proc/$_pid/fd" ]; then
+        for fd in /proc/"$_pid"/fd/*; do
+            if [ -L "$fd" ]; then
+                target=$(readlink "$fd" 2>/dev/null || true)
+                if [ -n "$target" ] && [ -f "$target" ]; then
+                    stat_out=$(stat -c '%d %i' "$target" 2>/dev/null || true)
+                    if [ -n "$stat_out" ]; then
+                        echo "$stat_out $target"
+                    fi
+                fi
+            fi
+        done
+    fi
+}
+
+# Run bpftrace and process output
+run_trace() {
+    cache_file=$(mktemp)
+    trap 'rm -f "$cache_file"' EXIT
+
+    # Pre-populate cache if we have a PID
+    if [ -n "$PID" ]; then
+        build_inode_cache "$PID" > "$cache_file"
+    fi
+
+    # Print header
+    printf "%-10s %-9s %10s  %s\n" "TIME" "EVENT" "OFFSET" "FILE"
+    printf "%s\n" "$(printf '%.0s-' $(seq 1 80))"
+
+    bpftrace "$BPFTRACE_SCRIPT" 2>&1 | awk -v cache_file="$cache_file" -v no_color="$NO_COLOR" -v pid="$PID" '
+    BEGIN {
+        # Load initial cache
+        while ((getline line < cache_file) > 0) {
+            split(line, parts, " ")
+            dev = parts[1]
+            ino = parts[2]
+            # Reconstruct path (may contain spaces)
+            path = ""
+            for (i = 3; i <= length(parts); i++) {
+                if (path != "") path = path " "
+                path = path parts[i]
+            }
+            key = dev ":" ino
+            inode_cache[key] = path
+        }
+        close(cache_file)
+
+        # Colors
+        if (no_color == "") {
+            RED = "\033[0;31m"
+            GREEN = "\033[0;32m"
+            YELLOW = "\033[0;33m"
+            NC = "\033[0m"
+        } else {
+            RED = GREEN = YELLOW = NC = ""
+        }
+    }
+
+    function shorten_path(path) {
+        # Strip common prefix
+        sub(/^\/var\/lib\/lavinmq\//, "", path)
+        return path
+    }
+
+    function format_size(bytes) {
+        if (bytes >= 1073741824) return sprintf("%.1fGB", bytes / 1073741824)
+        if (bytes >= 1048576) return sprintf("%.1fMB", bytes / 1048576)
+        if (bytes >= 1024) return sprintf("%.1fKB", bytes / 1024)
+        return sprintf("%dB", bytes)
+    }
+
+    function format_time(nsecs) {
+        # Convert nanoseconds to HH:MM:SS
+        secs = int(nsecs / 1000000000)
+        cmd = "date -d @" secs " +%H:%M:%S 2>/dev/null || date -r " secs " +%H:%M:%S 2>/dev/null"
+        cmd | getline time_str
+        close(cmd)
+        if (time_str == "") {
+            # Fallback: just show relative seconds
+            return sprintf("%8ds", secs % 86400)
+        }
+        return time_str
+    }
+
+    function resolve_inode(dev, ino) {
+        key = dev ":" ino
+        if (key in inode_cache) {
+            return inode_cache[key]
+        }
+
+        # Try to find via /proc/PID/fd
+        if (pid != "") {
+            cmd = "readlink /proc/" pid "/fd/* 2>/dev/null | while read f; do " \
+                  "if [ -f \"$f\" ]; then " \
+                  "  stat -c \"%d %i %n\" \"$f\" 2>/dev/null; " \
+                  "fi; done | grep \"^" dev " " ino " \""
+            if ((cmd | getline result) > 0) {
+                close(cmd)
+                split(result, parts, " ")
+                path = ""
+                for (i = 3; i <= length(parts); i++) {
+                    if (path != "") path = path " "
+                    path = path parts[i]
+                }
+                inode_cache[key] = path
+                return path
+            }
+            close(cmd)
+        }
+
+        # Try find on common data directories
+        cmd = "find /var/lib/lavinmq /tmp -inum " ino " 2>/dev/null | head -1"
+        if ((cmd | getline path) > 0 && path != "") {
+            close(cmd)
+            inode_cache[key] = path
+            return path
+        }
+        close(cmd)
+
+        # Return inode if path not found
+        return "<" dev ":" sprintf("%x", ino) ">"
+    }
+
+    # Skip header lines from bpftrace
+    /^Tracing|^FORMAT|^$/ { next }
+
+    # Parse: nsecs major:minor inode offset event_type
+    /^[0-9]+ [0-9]+:[0-9]+ [0-9a-f]+ [0-9]+ (fault|readahead)$/ {
+        nsecs = $1
+        dev = $2
+        ino = strtonum("0x" $3)
+        offset = $4
+        event = $5
+
+        # Parse device
+        split(dev, dev_parts, ":")
+        dev_num = dev_parts[1] * 256 + dev_parts[2]
+
+        path = shorten_path(resolve_inode(dev_num, ino))
+        time_str = format_time(nsecs)
+        offset_str = format_size(offset)
+
+        # Color based on event type
+        if (event == "fault") {
+            color = RED
+        } else {
+            color = GREEN
+        }
+
+        printf "%-10s %s%-9s%s %10s  %s\n", time_str, color, event, NC, offset_str, path
+        fflush()
+    }
+    '
+}
+
+echo "Starting mmap trace for LavinMQ..."
+if [ -n "$PID" ]; then
+    echo "Tracing PID: $PID"
+fi
+echo ""
+
+run_trace

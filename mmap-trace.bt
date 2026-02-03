@@ -1,0 +1,44 @@
+#!/usr/bin/env bpftrace
+/*
+ * mmap-trace.bt - Trace page faults and readahead for LavinMQ
+ *
+ * Captures file-backed memory activity to help diagnose I/O patterns.
+ *
+ * Usage: sudo bpftrace mmap-trace.bt
+ *        sudo bpftrace -e '$1' mmap-trace.bt  # filter by PID
+ *
+ * Output format: nsecs major:minor inode offset event_type
+ */
+
+BEGIN
+{
+    printf("Tracing mmap activity for lavinmq... Hit Ctrl-C to end.\n");
+    printf("FORMAT: timestamp dev inode offset type\n");
+}
+
+tracepoint:filemap:mm_filemap_fault
+/comm == "lavinmq"/
+{
+    printf("%llu %d:%d %lx %lu fault\n",
+        nsecs,
+        args->s_dev >> 20,
+        args->s_dev & 0xfffff,
+        args->i_ino,
+        args->index * 4096);
+}
+
+tracepoint:filemap:mm_filemap_add_to_page_cache
+/comm == "lavinmq"/
+{
+    printf("%llu %d:%d %lx %lu readahead\n",
+        nsecs,
+        args->s_dev >> 20,
+        args->s_dev & 0xfffff,
+        args->i_ino,
+        args->index * 4096);
+}
+
+END
+{
+    printf("\nTracing complete.\n");
+}
